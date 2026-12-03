@@ -291,6 +291,106 @@ it('creates a comprehensive active plan with its primary route and every reselle
         ->and($plan->parentPrices()->count())->toBe(2);
 });
 
+it('loads provider API IDs into an editable update and creation preview', function () {
+    [$parent, $admin] = catalogParent('provider-id-lookup-parent');
+    $category = catalogCategory();
+    $connection = catalogRouting($parent);
+    $levels = catalogLevels($parent);
+    $plan = $parent->productPlans()->create([
+        'product_plan_category_id' => $category->id,
+        'product_plan_name' => 'Existing 1GB',
+        'api_id' => 'internal-existing',
+        'cost_price' => 200,
+        'profit_category' => 'flat',
+        'visibility' => false,
+        'affiliate_visibility' => false,
+        'public_visibility' => false,
+    ]);
+    $plan->providerRoutes()->create([
+        'parent_business_id' => $parent->id,
+        'parent_provider_connection_id' => $connection->id,
+        'provider_plan_id' => '25',
+        'priority' => 1,
+        'active' => false,
+    ]);
+    $plan->parentPrices()->create([
+        'parent_business_id' => $parent->id,
+        'parent_reseller_level_id' => $levels[0]->id,
+        'selling_price' => 220,
+        'max_profit' => 20,
+    ]);
+
+    $this->actingAs($admin, 'parent_admin')
+        ->postJson('/parent-admin/product-plans/provider-ids/lookup', [
+            'parent_provider_connection_id' => $connection->id,
+            'api_ids' => "25\n99\n25",
+        ])->assertOk()
+        ->assertJsonCount(2, 'rows')
+        ->assertJsonPath('matched_count', 1)
+        ->assertJsonPath('missing_count', 1)
+        ->assertJsonPath('rows.0.id', $plan->id)
+        ->assertJsonPath('rows.0.status', 'update')
+        ->assertJsonPath('rows.0.prices.0.selling_price', '220.00')
+        ->assertJsonPath('rows.1.provider_plan_id', '99')
+        ->assertJsonPath('rows.1.status', 'create');
+});
+
+it('atomically updates and creates plans selected by provider API ID', function () {
+    [$parent, $admin] = catalogParent('provider-id-save-parent');
+    $category = catalogCategory();
+    $connection = catalogRouting($parent);
+    $levels = catalogLevels($parent);
+    $existing = $parent->productPlans()->create([
+        'product_plan_category_id' => $category->id,
+        'product_plan_name' => 'Old name',
+        'api_id' => 'old-internal',
+        'cost_price' => 100,
+        'profit_category' => 'flat',
+        'visibility' => false,
+        'affiliate_visibility' => false,
+        'public_visibility' => false,
+    ]);
+    $existing->providerRoutes()->create([
+        'parent_business_id' => $parent->id,
+        'parent_provider_connection_id' => $connection->id,
+        'provider_plan_id' => 'EXISTING-25',
+        'priority' => 1,
+        'active' => false,
+    ]);
+    $prices = collect($levels)->map(fn ($level) => [
+        'parent_reseller_level_id' => $level->id,
+        'selling_price' => 170,
+        'max_profit' => 20,
+    ])->all();
+
+    $this->actingAs($admin, 'parent_admin')
+        ->postJson('/parent-admin/product-plans/provider-ids/upsert', [
+            'parent_provider_connection_id' => $connection->id,
+            'plans' => [
+                [
+                    'id' => $existing->id, 'provider_plan_id' => 'EXISTING-25',
+                    'product_plan_name' => 'Updated name', 'product_plan_category_id' => $category->id,
+                    'api_id' => 'updated-internal', 'cost_price' => 150, 'admin_cost_price' => 150,
+                    'profit_category' => 'flat', 'visibility' => true,
+                    'affiliate_visibility' => true, 'public_visibility' => true, 'prices' => $prices,
+                ],
+                [
+                    'id' => null, 'provider_plan_id' => 'NEW-99',
+                    'product_plan_name' => 'New provider plan', 'product_plan_category_id' => $category->id,
+                    'api_id' => 'provider-id-save-parent-NEW-99', 'cost_price' => 150, 'admin_cost_price' => 150,
+                    'profit_category' => 'flat', 'visibility' => true,
+                    'affiliate_visibility' => true, 'public_visibility' => true, 'prices' => $prices,
+                ],
+            ],
+        ])->assertOk()
+        ->assertJsonPath('updated', 1)
+        ->assertJsonPath('created', 1);
+
+    expect($existing->fresh()->product_plan_name)->toBe('Updated name')
+        ->and($parent->productPlans()->count())->toBe(2)
+        ->and($parent->productPlans()->where('product_plan_name', 'New provider plan')->sole()->providerRoutes()->sole()->provider_plan_id)->toBe('NEW-99');
+});
+
 it('rejects an active external parent plan without approved same-parent routing and complete prices', function () {
     [$parent, $admin] = catalogParent('guarded-plan-parent');
     [$foreignParent] = catalogParent('foreign-route-parent');

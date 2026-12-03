@@ -103,6 +103,164 @@ class ProductPlanController extends Controller
         ]);
     }
 
+    public function lookupProviderIds(Request $request): JsonResponse
+    {
+        $parent = $request->user('parent_admin')->parentBusiness;
+        $data = $request->validate([
+            'parent_provider_connection_id' => ['required', 'integer'],
+            'api_ids' => ['required', 'string', 'max:20000'],
+        ]);
+        $connection = $parent->providerConnections()
+            ->where('status', 'active')
+            ->where('approval_status', 'approved')
+            ->findOrFail($data['parent_provider_connection_id']);
+        $apiIds = $this->providerIdsFromText($data['api_ids']);
+        if ($apiIds === []) {
+            throw ValidationException::withMessages(['api_ids' => 'Enter at least one provider API ID.']);
+        }
+        if (count($apiIds) > 100) {
+            throw ValidationException::withMessages(['api_ids' => 'Load no more than 100 provider API IDs at once.']);
+        }
+
+        $levels = $parent->resellerLevels()->where('status', 'active')->orderBy('position')->get(['id', 'name', 'position']);
+        $matched = ProductPlan::query()
+            ->where('parent_business_id', $parent->id)
+            ->whereHas('providerRoutes', fn ($query) => $query
+                ->where('parent_provider_connection_id', $connection->id)
+                ->whereIn('provider_plan_id', $apiIds))
+            ->with([
+                'providerRoutes' => fn ($query) => $query->where('parent_provider_connection_id', $connection->id),
+                'parentPrices',
+            ])->get()
+            ->flatMap(fn (ProductPlan $plan) => $plan->providerRoutes->mapWithKeys(
+                fn ($route) => ['provider:'.strtolower((string) $route->provider_plan_id) => $plan]
+            ));
+
+        $rows = collect($apiIds)->map(function (string $apiId) use ($matched, $levels, $connection, $parent): array {
+            $plan = $matched->get('provider:'.strtolower($apiId));
+
+            return [
+                'id' => $plan?->id,
+                'status' => $plan ? 'update' : 'create',
+                'provider_plan_id' => $apiId,
+                'product_plan_name' => $plan?->product_plan_name ?? '',
+                'product_plan_category_id' => $plan?->product_plan_category_id ?? '',
+                'api_id' => $plan?->api_id ?? $this->pastedPlanInternalReference($parent, $apiId),
+                'admin_cost_price' => $plan?->admin_cost_price ?? '',
+                'cost_price' => $plan?->cost_price ?? '',
+                'data_size_in_mb' => $plan?->data_size_in_mb ?? '',
+                'validity_in_days' => $plan?->validity_in_days ?? '',
+                'profit_category' => $plan?->profit_category ?: 'flat',
+                'visibility' => (bool) ($plan?->visibility ?? false),
+                'affiliate_visibility' => (bool) ($plan?->affiliate_visibility ?? false),
+                'public_visibility' => (bool) ($plan?->public_visibility ?? false),
+                'route' => [
+                    'parent_provider_connection_id' => $connection->id,
+                    'provider_plan_id' => $apiId,
+                ],
+                'prices' => $levels->map(fn ($level) => [
+                    'parent_reseller_level_id' => $level->id,
+                    'name' => $level->name,
+                    'selling_price' => $plan?->parentPrices->firstWhere('parent_reseller_level_id', $level->id)?->selling_price ?? '',
+                    'max_profit' => $plan?->parentPrices->firstWhere('parent_reseller_level_id', $level->id)?->max_profit ?? '',
+                ])->values()->all(),
+            ];
+        })->values();
+
+        return response()->json([
+            'rows' => $rows,
+            'matched_count' => $rows->where('status', 'update')->count(),
+            'missing_count' => $rows->where('status', 'create')->count(),
+        ]);
+    }
+
+    public function upsertProviderIds(Request $request): JsonResponse
+    {
+        $parent = $request->user('parent_admin')->parentBusiness;
+        $data = $request->validate([
+            'parent_provider_connection_id' => ['required', 'integer'],
+            'plans' => ['required', 'array', 'min:1', 'max:100'],
+            'plans.*.id' => ['nullable', 'integer', 'distinct'],
+            'plans.*.provider_plan_id' => ['required', 'string', 'max:255', 'distinct:strict'],
+            'plans.*.product_plan_name' => ['required', 'string', 'max:255'],
+            'plans.*.product_plan_category_id' => ['required', 'integer', Rule::exists('product_plan_categories', 'id')],
+            'plans.*.api_id' => ['nullable', 'string', 'max:255'],
+            'plans.*.admin_cost_price' => ['nullable', 'numeric', 'min:0'],
+            'plans.*.cost_price' => ['required', 'numeric', 'min:0'],
+            'plans.*.data_size_in_mb' => ['nullable', 'numeric', 'min:0'],
+            'plans.*.validity_in_days' => ['nullable', 'integer', 'min:0'],
+            'plans.*.profit_category' => ['required', Rule::in(['flat', 'percent'])],
+            'plans.*.visibility' => ['required', 'boolean'],
+            'plans.*.affiliate_visibility' => ['required', 'boolean'],
+            'plans.*.public_visibility' => ['required', 'boolean'],
+            'plans.*.prices' => ['required', 'array', 'max:6'],
+            'plans.*.prices.*.parent_reseller_level_id' => ['required', 'integer'],
+            'plans.*.prices.*.selling_price' => ['nullable', 'numeric', 'min:0'],
+            'plans.*.prices.*.max_profit' => ['nullable', 'numeric', 'min:0'],
+        ]);
+        $connection = $parent->providerConnections()
+            ->where('status', 'active')
+            ->where('approval_status', 'approved')
+            ->findOrFail($data['parent_provider_connection_id']);
+        $activeLevelIds = $parent->resellerLevels()->where('status', 'active')->pluck('id')->map(fn ($id) => (int) $id)->sort()->values()->all();
+        $existingIds = collect($data['plans'])->pluck('id')->filter()->map(fn ($id) => (int) $id);
+        $existing = ProductPlan::query()->where('parent_business_id', $parent->id)->whereIn('id', $existingIds)->get()->keyBy('id');
+        if ($existing->count() !== $existingIds->count()) {
+            throw ValidationException::withMessages(['plans' => 'One or more plans do not belong to this parent.']);
+        }
+
+        foreach ($data['plans'] as $index => $row) {
+            if (! $row['visibility'] && ($row['affiliate_visibility'] || $row['public_visibility'])) {
+                throw ValidationException::withMessages(["plans.{$index}.visibility" => 'A hidden plan cannot be visible to affiliates or the public.']);
+            }
+            $filledPrices = collect($row['prices'])->filter(fn ($price) => filled($price['selling_price'] ?? null));
+            $submittedLevelIds = $filledPrices->pluck('parent_reseller_level_id')->map(fn ($id) => (int) $id)->sort()->values()->all();
+            if ($row['visibility'] && $submittedLevelIds !== $activeLevelIds) {
+                throw ValidationException::withMessages(["plans.{$index}.prices" => 'Provide a selling price for every active reseller level before making this plan active.']);
+            }
+            if (array_diff($submittedLevelIds, $activeLevelIds) !== []) {
+                throw ValidationException::withMessages(["plans.{$index}.prices" => 'A reseller price does not belong to this parent.']);
+            }
+            foreach ($filledPrices as $price) {
+                if ((float) $price['selling_price'] < (float) $row['cost_price']) {
+                    throw ValidationException::withMessages(["plans.{$index}.prices" => 'Reseller selling prices cannot be below provider cost.']);
+                }
+            }
+            if (filled($row['id'] ?? null)) {
+                $routeMatches = $existing->get((int) $row['id'])->providerRoutes()
+                    ->where('parent_provider_connection_id', $connection->id)
+                    ->where('provider_plan_id', $row['provider_plan_id'])->exists();
+                if (! $routeMatches) {
+                    throw ValidationException::withMessages(["plans.{$index}.provider_plan_id" => 'This provider API ID no longer belongs to the selected plan. Reload the plans and try again.']);
+                }
+            }
+        }
+
+        $counts = DB::transaction(function () use ($parent, $connection, $data, $existing): array {
+            $counts = ['created' => 0, 'updated' => 0];
+            foreach ($data['plans'] as $row) {
+                $attributes = collect($row)->except(['id', 'provider_plan_id'])->all();
+                $attributes['route'] = [
+                    'parent_provider_connection_id' => $connection->id,
+                    'provider_plan_id' => $row['provider_plan_id'],
+                ];
+                if (filled($row['id'] ?? null)) {
+                    $this->catalog->updateConfiguration($parent, $existing->get((int) $row['id']), $attributes, $this->routeSwitcher);
+                    $counts['updated']++;
+                } else {
+                    $this->catalog->createPlan($parent, $attributes);
+                    $counts['created']++;
+                }
+            }
+            return $counts;
+        });
+
+        return response()->json([
+            ...$counts,
+            'message' => "Provider update complete: {$counts['created']} created, {$counts['updated']} updated.",
+        ]);
+    }
+
     public function edit(Request $request, ProductPlan $plan): View
     {
         $parent = $request->user('parent_admin')->parentBusiness;
@@ -576,6 +734,16 @@ class ProductPlanController extends Controller
     private function pastedPlanInternalReference(ParentBusiness $parent, string $providerPlanId): string
     {
         return substr(trim((string) $parent->slug).'-'.trim($providerPlanId), 0, 255);
+    }
+
+    private function providerIdsFromText(string $text): array
+    {
+        return collect(preg_split('/[\s,;]+/', trim($text)) ?: [])
+            ->map(fn ($id) => trim((string) $id))
+            ->filter()
+            ->unique(fn ($id) => strtolower($id))
+            ->values()
+            ->all();
     }
 
     private function looksLikeCopiedPlanTable(string $rawText): bool

@@ -60,13 +60,18 @@
 
     <section class="rounded-2xl border-2 border-emerald-200 bg-white p-5 shadow-sm">
         <div class="flex flex-wrap items-start justify-between gap-4">
-            <div><p class="text-xs font-bold uppercase tracking-wider text-emerald-700">Provider API ID update</p><h2 class="mt-1 text-lg font-semibold">Load plans by provider IDs</h2><p class="mt-1 max-w-3xl text-sm text-slate-500">Paste provider external plan IDs to load matching plans into one editable preview. Missing IDs become new draft rows that you can complete before saving.</p></div>
+            <div><p class="text-xs font-bold uppercase tracking-wider text-emerald-700">Provider API ID update</p><h2 class="mt-1 text-lg font-semibold">Add or update provider plans</h2><p class="mt-1 max-w-3xl text-sm text-slate-500">Choose whether the provider records are existing plans or new plans, then review every detail in one editable preview.</p></div>
             <span class="rounded-full bg-emerald-50 px-3 py-1 text-xs font-semibold text-emerald-700">Up to 100 IDs</span>
         </div>
-        <form class="mt-5 grid gap-4 lg:grid-cols-[minmax(240px,0.7fr)_minmax(320px,1.3fr)_auto] lg:items-end" @submit.prevent="lookupProviderPlans()">
+        <form class="mt-5 space-y-4" @submit.prevent="lookupProviderPlans()">
+            <div class="inline-flex rounded-xl bg-slate-100 p-1"><button type="button" @click="setProviderMode('existing')" class="rounded-lg px-4 py-2 text-sm font-semibold" :class="providerLookup.mode==='existing'?'bg-white text-slate-950 shadow-sm':'text-slate-500'">Existing plans</button><button type="button" @click="setProviderMode('new')" class="rounded-lg px-4 py-2 text-sm font-semibold" :class="providerLookup.mode==='new'?'bg-white text-slate-950 shadow-sm':'text-slate-500'">New plans</button></div>
+            <div class="grid gap-4 lg:grid-cols-[minmax(220px,0.65fr)_minmax(220px,0.65fr)_minmax(320px,1.3fr)_auto] lg:items-end">
             <label class="text-sm font-medium">Provider connection<select x-model="providerLookup.connectionId" required class="mt-1 w-full rounded-xl border-slate-200"><option value="">Select provider</option>@foreach($connections as $connection)<option value="{{ $connection->id }}">{{ $connection->name }} · {{ $connection->providerConnection?->name }}</option>@endforeach</select></label>
-            <label class="text-sm font-medium">Provider external API IDs<textarea x-model="providerLookup.apiIds" required rows="3" class="mt-1 w-full rounded-xl border-slate-200 font-mono text-xs" placeholder="25&#10;35&#10;190"></textarea><span class="mt-1 block text-xs font-normal text-slate-400">One per line, or separate with commas/spaces.</span></label>
+            <label x-show="providerLookup.mode==='new'" class="text-sm font-medium">Product plan category<select x-model="providerLookup.categoryId" :required="providerLookup.mode==='new'" class="mt-1 w-full rounded-xl border-slate-200"><option value="">Select category</option>@foreach($categories as $category)<option value="{{ $category->id }}">{{ $category->product_plan_category_name }} · {{ $category->network?->network_name ?: ($category->product?->product_name ?: 'General') }}</option>@endforeach</select></label>
+            <div x-show="providerLookup.mode==='existing'" class="hidden lg:block"></div>
+            <label class="text-sm font-medium"><span x-text="providerLookup.mode==='existing'?'Provider external API IDs':'New plan records'"></span><textarea x-model="providerLookup.apiIds" required :rows="providerLookup.mode==='new'?7:3" class="mt-1 w-full rounded-xl border-slate-200 font-mono text-xs" :placeholder="providerLookup.mode==='existing'?'25\n35\n190':'1GB MTN SME | 25 | 1000 | 30 | 320 | 10'"></textarea><span x-show="providerLookup.mode==='existing'" class="mt-1 block text-xs font-normal text-slate-400">Enter only IDs, one per line or separated with commas/spaces.</span><span x-show="providerLookup.mode==='new'" class="mt-1 block text-xs font-normal text-slate-500">Format: title | provider_api_id | size_mb | validity_days | cost_price | profit.</span></label>
             <button :disabled="providerLookup.loading" class="rounded-xl bg-emerald-600 px-5 py-3 text-sm font-semibold text-white disabled:opacity-50" x-text="providerLookup.loading ? 'Loading...' : 'Load plans'"></button>
+            </div>
         </form>
     </section>
 
@@ -281,10 +286,10 @@
         </section>
     </div>
 
-    <div x-cloak x-show="providerLookup.open" class="fixed inset-0 z-[100] flex items-center justify-center bg-slate-950/60 p-3" @click.self="closeProviderLookup()">
-        <section class="flex max-h-[95vh] w-full max-w-7xl flex-col overflow-hidden rounded-2xl bg-white shadow-2xl" role="dialog" aria-modal="true" aria-label="Provider API ID plan update">
+    <div x-cloak x-show="providerLookup.open" class="fixed inset-0 z-[100] overflow-y-auto bg-slate-950/60 p-3 sm:p-5" @click.self="closeProviderLookup()">
+        <section class="mx-auto flex min-h-0 w-full max-w-7xl flex-col overflow-hidden rounded-2xl bg-white shadow-2xl sm:max-h-[calc(100vh-2.5rem)]" role="dialog" aria-modal="true" aria-label="Provider API ID plan update">
             <div class="flex flex-wrap items-start justify-between gap-3 border-b p-5"><div><p class="text-xs font-bold uppercase tracking-wider text-emerald-700">Preview and correct</p><h2 class="mt-1 text-lg font-semibold">Provider plan changes</h2><p class="mt-1 text-sm text-slate-500"><strong x-text="providerLookup.matched"></strong> updates · <strong x-text="providerLookup.missing"></strong> new plans. Nothing is saved until you confirm.</p></div><button type="button" @click="closeProviderLookup()" class="rounded-lg border px-3 py-2 text-sm">Close</button></div>
-            <div class="flex-1 space-y-4 overflow-y-auto bg-slate-50 p-4">
+            <div class="min-h-0 flex-1 space-y-4 overflow-y-auto overscroll-contain bg-slate-50 p-4">
                 <template x-for="(row,index) in providerLookup.rows" :key="row.provider_plan_id">
                     <article class="rounded-xl border bg-white p-4">
                         <div class="flex flex-wrap items-center justify-between gap-3"><div class="flex items-center gap-3"><span class="rounded-full px-2.5 py-1 text-[10px] font-bold uppercase" :class="row.status==='create'?'bg-amber-100 text-amber-800':'bg-blue-100 text-blue-700'" x-text="row.status==='create'?'New':'Update'"></span><strong class="font-mono text-sm" x-text="row.provider_plan_id"></strong></div><div class="flex flex-wrap gap-3 text-xs"><label><input type="checkbox" x-model="row.visibility" @change="normalizeVisibility(row)"> Active</label><label><input type="checkbox" x-model="row.affiliate_visibility" :disabled="!row.visibility"> Affiliates</label><label><input type="checkbox" x-model="row.public_visibility" :disabled="!row.visibility"> Public</label></div></div>
@@ -314,7 +319,7 @@
 document.addEventListener('alpine:init',()=>{
     Alpine.data('productPlanWorkspace',()=>({
         mode:'single', drawerOpen:false, selectedPlan:null, selectedIds:[], selectionScope:'selected', bulkAction:'', switchModalOpen:false, switchRows:[], targetConnectionId:'', bulkEditOpen:false, bulkEditRows:[], submitting:false, syncingAll:false, notice:'', error:'',
-        providerLookup:{connectionId:'',apiIds:'',open:false,loading:false,saving:false,rows:[],matched:0,missing:0},
+        providerLookup:{mode:'existing',connectionId:'',categoryId:'',apiIds:'',open:false,loading:false,saving:false,rows:[],matched:0,missing:0},
         plans:@json($workspacePlans),
         connections:@json($connections->map(fn($connection)=>['id'=>(string)$connection->id,'label'=>$connection->name.' · '.($connection->providerConnection?->name ?: 'Provider')])->values()),
         openDrawer(id){ this.selectedPlan=JSON.parse(JSON.stringify(this.plans[String(id)])); this.drawerOpen=true },
@@ -322,11 +327,12 @@ document.addEventListener('alpine:init',()=>{
         closeSwitchModal(){ this.switchModalOpen=false; this.switchRows=[]; this.targetConnectionId='' },
         closeBulkEdit(){ this.bulkEditOpen=false; this.bulkEditRows=[] },
         closeProviderLookup(){ this.providerLookup.open=false; this.providerLookup.rows=[] },
+        setProviderMode(mode){ this.providerLookup.mode=mode; this.providerLookup.categoryId=''; this.providerLookup.apiIds=''; this.error='' },
         closeOverlays(){ this.closeDrawer(); this.closeSwitchModal(); this.closeBulkEdit(); this.closeProviderLookup() },
         async lookupProviderPlans(){
             this.error=''; this.notice=''; this.providerLookup.loading=true;
             try{
-                const response=await fetch(@js(route('parent-admin.product-plans.provider-ids.lookup')),{method:'POST',headers:{Accept:'application/json','Content-Type':'application/json','X-CSRF-TOKEN':@js(csrf_token())},body:JSON.stringify({parent_provider_connection_id:this.providerLookup.connectionId,api_ids:this.providerLookup.apiIds})});
+                const response=await fetch(@js(route('parent-admin.product-plans.provider-ids.lookup')),{method:'POST',headers:{Accept:'application/json','Content-Type':'application/json','X-CSRF-TOKEN':@js(csrf_token())},body:JSON.stringify({mode:this.providerLookup.mode,parent_provider_connection_id:this.providerLookup.connectionId,product_plan_category_id:this.providerLookup.categoryId || null,api_ids:this.providerLookup.apiIds})});
                 const data=await response.json().catch(()=>({}));
                 if(!response.ok) throw new Error(Object.values(data.errors||{}).flat()[0] || data.message || 'Unable to load provider plans.');
                 this.providerLookup.rows=data.rows; this.providerLookup.matched=data.matched_count; this.providerLookup.missing=data.missing_count; this.providerLookup.open=true;

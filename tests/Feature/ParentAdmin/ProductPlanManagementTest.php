@@ -322,6 +322,7 @@ it('loads provider API IDs into an editable update and creation preview', functi
 
     $this->actingAs($admin, 'parent_admin')
         ->postJson('/parent-admin/product-plans/provider-ids/lookup', [
+            'mode' => 'existing',
             'parent_provider_connection_id' => $connection->id,
             'api_ids' => "25\n99\n25",
         ])->assertOk()
@@ -333,6 +334,34 @@ it('loads provider API IDs into an editable update and creation preview', functi
         ->assertJsonPath('rows.0.prices.0.selling_price', '220.00')
         ->assertJsonPath('rows.1.provider_plan_id', '99')
         ->assertJsonPath('rows.1.status', 'create');
+});
+
+it('prepares complete new plan rows before opening the provider preview', function () {
+    [$parent, $admin] = catalogParent('provider-new-preview-parent');
+    $category = catalogCategory();
+    $connection = catalogRouting($parent);
+    catalogLevels($parent);
+
+    $this->actingAs($admin, 'parent_admin')
+        ->postJson('/parent-admin/product-plans/provider-ids/lookup', [
+            'mode' => 'new',
+            'parent_provider_connection_id' => $connection->id,
+            'product_plan_category_id' => $category->id,
+            'api_ids' => 'MTN SME 1GB | NEW-101 | 1000 | 30 | 320 | 10',
+        ])->assertOk()
+        ->assertJsonPath('matched_count', 0)
+        ->assertJsonPath('missing_count', 1)
+        ->assertJsonPath('rows.0.status', 'create')
+        ->assertJsonPath('rows.0.provider_plan_id', 'NEW-101')
+        ->assertJsonPath('rows.0.product_plan_category_id', $category->id)
+        ->assertJsonPath('rows.0.cost_price', '320.00')
+        ->assertJsonPath('rows.0.admin_cost_price', '320.00')
+        ->assertJsonPath('rows.0.data_size_in_mb', '1000')
+        ->assertJsonPath('rows.0.validity_in_days', '30')
+        ->assertJsonPath('rows.0.prices.0.selling_price', '330.00')
+        ->assertJsonPath('rows.0.prices.1.max_profit', '10.00');
+
+    expect($parent->productPlans()->count())->toBe(0);
 });
 
 it('atomically updates and creates plans selected by provider API ID', function () {

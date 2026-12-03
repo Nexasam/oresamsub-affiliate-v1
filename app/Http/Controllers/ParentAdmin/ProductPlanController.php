@@ -108,12 +108,18 @@ class ProductPlanController extends Controller
         $parent = $request->user('parent_admin')->parentBusiness;
         $data = $request->validate([
             'parent_provider_connection_id' => ['required', 'integer'],
+            'mode' => ['required', Rule::in(['existing', 'new'])],
+            'product_plan_category_id' => ['nullable', 'required_if:mode,new', 'integer', Rule::exists('product_plan_categories', 'id')],
             'api_ids' => ['required', 'string', 'max:20000'],
         ]);
         $connection = $parent->providerConnections()
             ->where('status', 'active')
             ->where('approval_status', 'approved')
             ->findOrFail($data['parent_provider_connection_id']);
+        if ($data['mode'] === 'new') {
+            return $this->newProviderPlanPreview($parent, $connection, $data['api_ids'], (int) $data['product_plan_category_id']);
+        }
+
         $apiIds = $this->providerIdsFromText($data['api_ids']);
         if ($apiIds === []) {
             throw ValidationException::withMessages(['api_ids' => 'Enter at least one provider API ID.']);
@@ -744,6 +750,103 @@ class ProductPlanController extends Controller
             ->unique(fn ($id) => strtolower($id))
             ->values()
             ->all();
+    }
+
+    private function newProviderPlanPreview(ParentBusiness $parent, $connection, string $text, int $categoryId): JsonResponse
+    {
+        $lines = collect(preg_split('/\R/', trim($text)) ?: [])->map(fn ($line) => trim((string) $line))->filter()->values();
+        if ($lines->isEmpty()) {
+            throw ValidationException::withMessages(['api_ids' => 'Enter at least one new plan row.']);
+        }
+        if ($lines->count() > 100) {
+            throw ValidationException::withMessages(['api_ids' => 'Load no more than 100 new plans at once.']);
+        }
+
+        $category = ProductPlanCategory::query()->findOrFail($categoryId);
+        $levels = $parent->resellerLevels()->where('status', 'active')->orderBy('position')->get(['id', 'name', 'position']);
+        if ($levels->isEmpty()) {
+            throw ValidationException::withMessages(['api_ids' => 'Create at least one active reseller level before adding plans.']);
+        }
+
+        $rows = [];
+        $errors = [];
+        $seen = [];
+        foreach ($lines as $offset => $line) {
+            $lineNumber = $offset + 1;
+            $columns = array_map('trim', explode('|', $line));
+            if ($lineNumber === 1 && str_contains(strtolower($line), 'provider') && str_contains(strtolower($line), 'cost')) {
+                continue;
+            }
+            if (count($columns) !== 6) {
+                $errors[] = "Line {$lineNumber}: use title | provider_api_id | size_mb | validity_days | cost_price | profit.";
+                continue;
+            }
+            [$title, $providerId, $size, $validity, $cost, $profit] = $columns;
+            $key = strtolower($providerId);
+            if ($title === '' || $providerId === '' || ! is_numeric($cost) || ! is_numeric($profit)) {
+                $errors[] = "Line {$lineNumber}: title, provider API ID, numeric cost price and numeric profit are required.";
+                continue;
+            }
+            if (($size !== '' && ! is_numeric($size)) || ($validity !== '' && filter_var($validity, FILTER_VALIDATE_INT) === false)) {
+                $errors[] = "Line {$lineNumber}: size must be numeric and validity must be a whole number of days.";
+                continue;
+            }
+            if (isset($seen[$key])) {
+                $errors[] = "Line {$lineNumber}: provider API ID {$providerId} is repeated.";
+                continue;
+            }
+            $seen[$key] = true;
+            $alreadyExists = ProductPlan::query()
+                ->where('parent_business_id', $parent->id)
+                ->whereHas('providerRoutes', fn ($query) => $query
+                    ->where('parent_provider_connection_id', $connection->id)
+                    ->where('provider_plan_id', $providerId))
+                ->exists();
+            if ($alreadyExists) {
+                $errors[] = "Line {$lineNumber}: provider API ID {$providerId} already exists. Use Existing plans mode to update it.";
+                continue;
+            }
+
+            $costValue = round((float) $cost, 2);
+            $profitValue = round((float) $profit, 2);
+            if ($costValue < 0 || $profitValue < 0) {
+                $errors[] = "Line {$lineNumber}: cost and profit cannot be negative.";
+                continue;
+            }
+            $sellingPrice = number_format($costValue + $profitValue, 2, '.', '');
+            $rows[] = [
+                'id' => null,
+                'status' => 'create',
+                'provider_plan_id' => $providerId,
+                'product_plan_name' => $title,
+                'product_plan_category_id' => $category->id,
+                'api_id' => $this->pastedPlanInternalReference($parent, $providerId),
+                'admin_cost_price' => number_format($costValue, 2, '.', ''),
+                'cost_price' => number_format($costValue, 2, '.', ''),
+                'data_size_in_mb' => $size,
+                'validity_in_days' => $validity,
+                'profit_category' => 'flat',
+                'visibility' => true,
+                'affiliate_visibility' => true,
+                'public_visibility' => true,
+                'route' => ['parent_provider_connection_id' => $connection->id, 'provider_plan_id' => $providerId],
+                'prices' => $levels->map(fn ($level) => [
+                    'parent_reseller_level_id' => $level->id,
+                    'name' => $level->name,
+                    'selling_price' => $sellingPrice,
+                    'max_profit' => number_format($profitValue, 2, '.', ''),
+                ])->values()->all(),
+            ];
+        }
+        if ($errors !== []) {
+            throw ValidationException::withMessages(['api_ids' => $errors]);
+        }
+
+        return response()->json([
+            'rows' => $rows,
+            'matched_count' => 0,
+            'missing_count' => count($rows),
+        ]);
     }
 
     private function looksLikeCopiedPlanTable(string $rawText): bool
